@@ -143,3 +143,46 @@ for obj := it.Next(); obj != nil; obj = it.Next() {
 //   Joe is aged 30
 //   Lucy is aged 35
 ```
+
+Snapshot diffs
+==============
+
+`SnapshotDiff` computes the differences between two snapshots without
+materializing either one into a map. It streams an ordered merge of each
+table's primary index, so the amount of memory it uses is bounded by a
+constant regardless of table size, and every primary key is reported at most
+once even when the table has several secondary or multi-value indexes.
+
+```go
+before := db.Snapshot()
+
+// ... commit some inserts, updates and deletes ...
+
+after := db.Snapshot()
+
+iter, err := memdb.SnapshotDiff(context.Background(), before, after)
+if err != nil {
+    panic(err)
+}
+defer iter.Close()
+
+for {
+    diff := iter.Next()
+    if diff == nil {
+        break
+    }
+    switch diff.Type {
+    case memdb.DiffInsert:
+        // diff.After is the new object
+    case memdb.DiffUpdate:
+        // diff.Before is the old object, diff.After the new one
+    case memdb.DiffDelete:
+        // diff.Before is the removed object
+    }
+}
+```
+
+Tables are visited in lexicographic order and the diffs within a table are
+ordered by primary key. Cancelling the context stops iteration; the
+cancellation error is returned by `Close`.
+
