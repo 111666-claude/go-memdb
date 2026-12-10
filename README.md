@@ -27,6 +27,16 @@ The database provides the following:
   results. This lets callers easily watch for changes in the database in a very general
   way.
 
+* Coalesced Subscriptions - In addition to the one-shot query watch channels, MemDB
+  provides long-lived `SubscribeTable`, `SubscribeTables` and `SubscribePrefix` entry
+  points. Subscriptions can merge bursts of commits inside a configurable time window
+  (`WithCoalesceWindow`), so a table updated thousands of times per second wakes each
+  subscriber at a bounded rate instead of once per commit. Every notification carries
+  the latest commit `Revision`, so the newest state is never lost even when intermediate
+  commits are collapsed. Only commits that actually touch the subscribed table or index
+  prefix notify; aborted transactions, empty write transactions and unrelated tables do
+  not.
+
 For the underlying immutable radix trees, see [go-immutable-radix](https://github.com/hashicorp/go-immutable-radix).
 
 Documentation
@@ -143,3 +153,68 @@ for obj := it.Next(); obj != nil; obj = it.Next() {
 //   Joe is aged 30
 //   Lucy is aged 35
 ```
+
+Coalesced Subscriptions
+=======================
+
+The legacy `FirstWatch`/`Get` watch channels are one-shot: a high-frequency
+table closes a fresh channel on every commit, which forces callers to rebuild
+their query (and re-arm the watch) after each wake-up. For long-lived feeds,
+use the `Subscribe*` entry points instead. A subscription stays active across
+commits and, when given `WithCoalesceWindow`, merges all matching commits in
+each window into a single `Notification` carrying the newest commit revision:
+
+```go
+// Subscribe to the whole "person" table, merging bursts into at most one
+// notification per 10ms.
+sub, err := db.SubscribeTable("person", memdb.WithCoalesceWindow(10*time.Millisecond))
+if err != nil {
+    panic(err)
+}
+defer sub.Close()
+
+for n := range sub.Updates() {
+    // n.Revision is the newest commit revision merged into this
+    // notification. Rebuild the query in a fresh read transaction; the
+    // root pointer was swapped before the notification was produced, so
+    // the new state is already visible.
+    txn := db.Txn(false)
+    people, err := txn.Get("person", "age")
+    txn.Abort()
+    if err != nil {
+        panic(err)
+    }
+    for obj := people.Next(); obj != nil; obj = people.Next() {
+        _ = obj.(*Person)
+    }
+    _ = n.Revision
+}
+```
+
+Scopes:
+
+* `db.SubscribeTable("person", opts...)` — every commit that writes the table.
+  `db.Subscribe(...)` is a shorthand.
+* `db.SubscribeTables([]string{"person", "orders"}, opts...)` — a multi-table
+  scope; `Notification.Table` reports the table of the newest matching commit.
+* `db.SubscribePrefix("person", "name_prefix", "Armon", opts...)` — subscribes
+  to index keys sharing the raw `Armon` prefix in the `name` index. The index
+  name may include or omit the `_prefix` suffix, and the prefix uses the same
+  raw-key convention as `Txn.Get("person", "name_prefix", "Armon")` (for
+  `StringFieldIndex`, pass the field prefix without its trailing NUL
+  terminator).
+
+Options:
+
+* `WithCoalesceWindow(d)` — at most one notification per subscriber per `d`;
+  each notification reports the latest revision in the window. With the
+  default zero window, matching commits are forwarded without time coalescing.
+* `WithSubscribeBuffer(n)` — capacity of the `Updates` channel (default 1).
+* `WithSubscribeContext(ctx)` — cancel the subscription (and release its
+  goroutine) when `ctx` is cancelled. `Subscription.Close` does the same and is
+  safe to call multiple times.
+
+Notifications are only produced for commits that actually affect the scope:
+aborted transactions and empty write transactions never notify, and a prefix
+subscription is matched against the exact raw index keys (and prefix-subtree
+deletions) of the commit. The legacy Watch API is unchanged.

@@ -31,6 +31,16 @@ type MemDB struct {
 	root    unsafe.Pointer // *iradix.Tree underneath
 	primary bool
 
+	// revision is the monotonic number of write transactions committed on
+	// this MemDB. It is used to watermark coalesced Subscription
+	// notifications.
+	revision atomic.Uint64
+
+	// subs tracks the long-lived table/prefix subscriptions created through
+	// the Subscribe* entry points. It is nil only for MemDB values not created
+	// through NewMemDB or Snapshot.
+	subs *subscriptionRegistry
+
 	// There can only be a single writer at once
 	writer sync.Mutex
 }
@@ -47,6 +57,7 @@ func NewMemDB(schema *DBSchema) (*MemDB, error) {
 		schema:  schema,
 		root:    unsafe.Pointer(iradix.New()),
 		primary: true,
+		subs:    newSubscriptionRegistry(schema),
 	}
 	if err := db.initialize(); err != nil {
 		return nil, err
@@ -94,8 +105,19 @@ func (db *MemDB) Snapshot() *MemDB {
 		schema:  db.schema,
 		root:    unsafe.Pointer(db.getRoot()),
 		primary: false,
+		subs:    newSubscriptionRegistry(db.schema),
 	}
 	return clone
+}
+
+// Revision returns the monotonic commit revision of the MemDB. Every write
+// transaction that reaches Commit increments the revision exactly once,
+// including transactions that performed no mutations. Notification.Revision
+// reports the revision of the newest matching commit merged into the
+// notification, so consumers can use it as a watermark when rebuilding
+// queries after a coalesced wake-up.
+func (db *MemDB) Revision() uint64 {
+	return db.revision.Load()
 }
 
 // initialize is used to setup the DB for use after creation. This should

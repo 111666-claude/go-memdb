@@ -41,6 +41,16 @@ type Txn struct {
 	changes Changes
 
 	modified map[tableIndex]*iradix.Txn
+
+	// touched records the raw index keys written per (table, index) so that
+	// prefix subscriptions can match a commit precisely. It is populated only
+	// when at least one prefix subscription exists for the pair.
+	touched map[tableIndex][][]byte
+
+	// prefixDeletes records prefix-subtree deletions per (table, index) for
+	// prefix subscription matching. Populated under the same condition as
+	// touched.
+	prefixDeletes map[tableIndex][][]byte
 }
 
 // TrackChanges enables change tracking for the transaction. If called at any
@@ -152,6 +162,10 @@ func (txn *Txn) Commit() {
 	newRoot := txn.rootTxn.CommitOnly()
 	atomic.StorePointer(&txn.db.root, unsafe.Pointer(newRoot))
 
+	// Assign the commit revision used to watermark coalesced subscription
+	// notifications.
+	revision := txn.db.revision.Add(1)
+
 	// Now issue all of the mutation updates (this is safe to call
 	// even if mutation tracking isn't enabled); we do this after
 	// the root pointer is swapped so that waking responders will
@@ -161,9 +175,17 @@ func (txn *Txn) Commit() {
 	}
 	txn.rootTxn.Notify()
 
+	// Fan the commit out to the long-lived table/prefix subscriptions. This
+	// is also done after the root swap so subscription consumers rebuilding
+	// queries observe the committed state. Only scopes actually touched by
+	// this transaction are marked.
+	txn.db.subs.notifyCommit(txn, revision)
+
 	// Clear the txn
 	txn.rootTxn = nil
 	txn.modified = nil
+	txn.touched = nil
+	txn.prefixDeletes = nil
 
 	// Release the writer lock since this is invalid
 	txn.db.writer.Unlock()
@@ -264,6 +286,7 @@ func (txn *Txn) Insert(table string, obj interface{}) error {
 					// be unique anyways.
 					if !indexSchema.Unique {
 						valExist = append(valExist, idVal...)
+						valsExist[i] = valExist
 					}
 
 					// If we are writing to the same index with the same value,
@@ -273,6 +296,11 @@ func (txn *Txn) Insert(table string, obj interface{}) error {
 						indexTxn.Delete(valExist)
 					}
 				}
+				// Old index entries removed or overwritten by an update are
+				// part of the commit's impact on a prefix scope: an update
+				// that moves a key out of a subscribed prefix must still
+				// notify the subscription.
+				txn.recordTouchedKeys(table, name, valsExist)
 			}
 		}
 
@@ -285,6 +313,11 @@ func (txn *Txn) Insert(table string, obj interface{}) error {
 				return fmt.Errorf("missing value for index '%s'", name)
 			}
 		}
+
+		// Record the final raw index keys for precise prefix subscription
+		// matching. This is a no-op unless a prefix subscription exists for
+		// this (table, index).
+		txn.recordTouchedKeys(table, name, vals)
 
 		// Update the value of the index
 		for _, val := range vals {
@@ -358,12 +391,14 @@ func (txn *Txn) Delete(table string, obj interface{}) error {
 			// Handle non-unique index by computing a unique index.
 			// This is done by appending the primary key which must
 			// be unique anyways.
-			for _, val := range vals {
+			for i, val := range vals {
 				if !indexSchema.Unique {
 					val = append(val, idVal...)
+					vals[i] = val
 				}
 				indexTxn.Delete(val)
 			}
+			txn.recordTouchedKeys(table, name, vals)
 		}
 	}
 	if txn.changes != nil {
@@ -460,12 +495,14 @@ func (txn *Txn) DeletePrefix(table string, prefix_index string, prefix string) (
 				// Handle non-unique index by computing a unique index.
 				// This is done by appending the primary key which must
 				// be unique anyways.
-				for _, val := range vals {
+				for i, val := range vals {
 					if !indexSchema.Unique {
 						val = append(val, idVal...)
+						vals[i] = val
 					}
 					indexTxn.Delete(val)
 				}
+				txn.recordTouchedKeys(table, name, vals)
 			}
 		}
 
@@ -476,6 +513,7 @@ func (txn *Txn) DeletePrefix(table string, prefix_index string, prefix string) (
 		if !ok {
 			panic(fmt.Errorf("prefix %v matched some entries but DeletePrefix did not delete any ", prefix))
 		}
+		txn.recordPrefixDelete(table, deletePrefixIndex, []byte(prefix))
 		return true, nil
 	}
 	return false, nil
